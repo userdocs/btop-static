@@ -1,0 +1,99 @@
+name: 03 - zig cross build
+
+# Builds btop statically against musl using only zig as the compiler.
+# zig bundles clang, lld, libc++ and musl, so there is no cross toolchain to install.
+
+on:
+  - workflow_dispatch
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The same make settings btop's own CI uses for its static linux builds
+# https://github.com/aristocratos/btop/blob/main/.github/workflows/ci.yml
+env:
+  STATIC: "true"
+  STRIP: "true"
+  VERBOSE: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The linux musl targets zig provides
+        # https://codeberg.org/ziglang/zig/src/tag/0.17.1/lib/std/zig/target.zig
+        target:
+          [
+            aarch64-linux-musl,
+            aarch64_be-linux-musl,
+            arm-linux-musleabi,
+            arm-linux-musleabihf,
+            armeb-linux-musleabi,
+            armeb-linux-musleabihf,
+            thumb-linux-musleabi,
+            thumb-linux-musleabihf,
+            thumbeb-linux-musleabi,
+            thumbeb-linux-musleabihf,
+            hexagon-linux-musl,
+            loongarch64-linux-musl,
+            loongarch64-linux-muslf32,
+            loongarch64-linux-muslsf,
+            # m68k-linux-musl, # zig's libc++ does not compile for m68k
+            mips-linux-musleabi,
+            mips-linux-musleabihf,
+            mipsel-linux-musleabi,
+            mipsel-linux-musleabihf,
+            mips64-linux-muslabi64,
+            mips64-linux-muslabin32,
+            mips64el-linux-muslabi64,
+            mips64el-linux-muslabin32,
+            powerpc-linux-musleabi,
+            powerpc-linux-musleabihf,
+            powerpc64-linux-musl,
+            powerpc64le-linux-musl,
+            riscv32-linux-musl,
+            riscv64-linux-musl,
+            s390x-linux-musl,
+            x86-linux-musl,
+            x86_64-linux-musl,
+            x86_64-linux-muslx32,
+          ]
+
+    name: btop ${{ matrix.target }}
+
+    env:
+      CXX: zig c++ -target ${{ matrix.target }}
+      # The sha256 is the x86_64-linux shasum from https://ziglang.org/download/index.json
+      zig_version: "0.17.1"
+      zig_sha256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+    steps:
+      - name: Install zig
+        run: |
+          wget -q -P /tmp "https://ziglang.org/download/${zig_version}/zig-x86_64-linux-${zig_version}.tar.xz"
+          echo "${zig_sha256}  /tmp/zig-x86_64-linux-${zig_version}.tar.xz" | sha256sum --check --status
+          mkdir "${RUNNER_TEMP}/zig"
+          tar -xf "/tmp/zig-x86_64-linux-${zig_version}.tar.xz" -C "${RUNNER_TEMP}/zig" --strip-components=1
+          echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
+
+      - name: Git clone btop
+        run: git clone --depth 1 https://github.com/aristocratos/btop.git
+
+      - name: Build btop
+        working-directory: btop
+        run: make
+
+      - name: Show the binary in the job summary
+        run: file btop/bin/btop | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload btop
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: btop-${{ matrix.target }}
+          path: btop/bin/btop
+          if-no-files-found: error
