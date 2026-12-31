@@ -3,16 +3,16 @@ name: 01 - cross build and release
 on:
   - workflow_dispatch
 
-permissions:
-  actions: write
-  id-token: write
-  contents: write
-  attestations: write
-  packages: write
+permissions: {}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Both are needed to attest the binaries
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -77,9 +77,6 @@ jobs:
       - name: Docker - archive ${{ matrix.arch_type }} toolchain
         run: docker exec -w "${wd}/btop-completed" "${container_name}" sh -c 'tar -cJf ../${{ matrix.arch_type }}.tar.xz *'
 
-      - name: Host - Set btop version
-        run: echo "btop_version=$(curl -sL https://raw.githubusercontent.com/aristocratos/btop/main/src/btop.cpp | sed -rn 's|(.*)const string Version = "(.*)";|\2|p')" >> $GITHUB_ENV
-
       - name: Generate artifact attestation
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -87,14 +84,63 @@ jobs:
             btop-completed/bin/btop
             ${{ matrix.arch_type }}.tar.xz
 
-      - name: Create release - tag - assets
-        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
+      - name: Upload the archive for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          prerelease: false
-          artifacts: "${{ matrix.arch_type }}.tar.xz"
-          replacesArtifacts: true
-          tag: "v${{ env.btop_version }}"
-          name: "btop ${{ env.btop_version }} "
-          body: "btop ${{ env.btop_version }} built using https://github.com/userdocs/musl-cross-make"
-          allowUpdates: true
-          token: ${{ secrets.GITHUB_TOKEN }}
+          name: btop-${{ matrix.arch_type }}
+          path: ${{ matrix.arch_type }}.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  # All the archives go to one release, so a single job publishes them. If each build job did it
+  # they would race to create the release
+  release:
+    name: Publish release
+    needs: build
+    # When a target fails to build the others are still released
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: btop-*
+          path: archives
+          merge-multiple: true
+
+      - name: Set btop version
+        run: |
+          btop_version="$(curl -fsSL https://raw.githubusercontent.com/aristocratos/btop/main/src/btop.cpp | sed -rn 's|(.*)const string Version = "(.*)";|\2|p')"
+          test -n "${btop_version}"
+          echo "btop_version=${btop_version}" >> "${GITHUB_ENV}"
+
+      - name: Create release - tag - assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          release_tag="v${btop_version}"
+          release_title="btop ${btop_version}"
+          release_notes="btop ${btop_version} built using https://github.com/userdocs/musl-cross-make"
+
+          shopt -s nullglob
+          archives=(archives/*.tar.xz)
+          if ((${#archives[@]} == 0)); then
+            echo "::error::There are no archives to release"
+            exit 1
+          fi
+
+          if gh release view "${release_tag}" > /dev/null 2>&1; then
+            gh release edit "${release_tag}" \
+              --title "${release_title}" \
+              --notes "${release_notes}" \
+              --prerelease=false
+            gh release upload "${release_tag}" --clobber "${archives[@]}"
+          else
+            gh release create "${release_tag}" \
+              --title "${release_title}" \
+              --notes "${release_notes}" \
+              "${archives[@]}"
+          fi
