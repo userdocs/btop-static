@@ -13,13 +13,24 @@ on:
           - arm64
           - amd64
         default: arm64
+  # Changes to this file are tested in pull requests and on main, using the arm64 runner
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/03-zig-crossbuild.yml'
+  pull_request:
+    paths:
+      - '.github/workflows/03-zig-crossbuild.yml'
 
-run-name: 03 - zig cross build on ${{ inputs.runner }}
+run-name: 03 - zig cross build on ${{ inputs.runner || 'arm64' }}
 
 permissions: {}
 
+# A push to a pull request cancels the older run of that pull request. Every other run is in
+# a group of its own, so it is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 # The same make settings btop's own CI uses for its static linux builds
@@ -28,10 +39,9 @@ env:
   STATIC: "true"
   STRIP: "true"
   VERBOSE: "true"
-  # The zig that runs on the selected runner. Each sha256 is the matching shasum for
-  # x86_64-linux or aarch64-linux from https://ziglang.org/download/index.json
+  # The zig to build with, and the shasum of its x86_64-linux or aarch64-linux archive from
+  # https://ziglang.org/download/index.json, whichever runs on the selected runner
   zig_version: "0.17.1"
-  zig_arch: ${{ inputs.runner == 'amd64' && 'x86_64' || 'aarch64' }}
   zig_sha256: ${{ inputs.runner == 'amd64' && '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' || 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795' }}
 
 jobs:
@@ -41,6 +51,7 @@ jobs:
     name: prepare
     # There is no ubuntu-latest label for arm64, so it uses the newest numbered one
     runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 10
     outputs:
       btop_commit: ${{ steps.btop.outputs.commit }}
     steps:
@@ -57,19 +68,20 @@ jobs:
         id: zig-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}.tar.xz
-          key: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}-${{ env.zig_sha256 }}
+          path: zig.tar.xz
+          key: zig-${{ env.zig_sha256 }}
           lookup-only: true
 
       - name: Download zig
         if: steps.zig-cache.outputs.cache-hit != 'true'
         run: |
-          wget -q "https://ziglang.org/download/${zig_version}/zig-${zig_arch}-linux-${zig_version}.tar.xz"
-          echo "${zig_sha256}  zig-${zig_arch}-linux-${zig_version}.tar.xz" | sha256sum --check
+          wget -q --timeout=30 -O zig.tar.xz "https://ziglang.org/download/${zig_version}/zig-$(uname -m)-linux-${zig_version}.tar.xz"
+          echo "${zig_sha256}  zig.tar.xz" | sha256sum --check
 
   build:
     needs: prepare
     runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +103,7 @@ jobs:
             loongarch64-linux-musl,
             loongarch64-linux-muslf32,
             loongarch64-linux-muslsf,
-            # m68k-linux-musl, # zig's libc++ does not compile for m68k
+            # m68k-linux-musl, # zig's LLVM is built without the m68k backend
             mips-linux-musleabi,
             mips-linux-musleabihf,
             mipsel-linux-musleabi,
@@ -122,15 +134,16 @@ jobs:
       - name: Restore the zig archive from the cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}.tar.xz
-          key: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}-${{ env.zig_sha256 }}
+          path: zig.tar.xz
+          key: zig-${{ env.zig_sha256 }}
           fail-on-cache-miss: true
 
+      # The archive is checked again, so that a cache that was tampered with is not used
       - name: Install zig
         run: |
-          echo "${zig_sha256}  zig-${zig_arch}-linux-${zig_version}.tar.xz" | sha256sum --check
+          echo "${zig_sha256}  zig.tar.xz" | sha256sum --check
           mkdir "${RUNNER_TEMP}/zig"
-          tar -xf "zig-${zig_arch}-linux-${zig_version}.tar.xz" -C "${RUNNER_TEMP}/zig" --strip-components=1
+          tar -xf zig.tar.xz -C "${RUNNER_TEMP}/zig" --strip-components=1
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
       - name: Git clone btop
@@ -138,10 +151,9 @@ jobs:
 
       - name: Build btop
         working-directory: btop
-        run: make
-
-      - name: Show the binary in the job summary
-        run: file btop/bin/btop | tee -a "${GITHUB_STEP_SUMMARY}"
+        run: |
+          make
+          file bin/btop | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload btop
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,6 +169,7 @@ jobs:
     # When a target fails to build the others are still tested
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 45
     env:
       btop_commit: ${{ needs.prepare.outputs.btop_commit }}
     steps:
@@ -180,14 +193,13 @@ jobs:
             target="${dir#binaries/btop-}"
 
             # QEMU names some architectures differently to zig
+            arch="${target%%-*}"
             case "${target}" in
               *-muslx32) arch="" ;;
-              mips64-*n32) arch="mipsn32" ;;
-              mips64el-*n32) arch="mipsn32el" ;;
-              powerpc*) arch="ppc${target#powerpc}" arch="${arch%%-*}" ;;
-              thumb*) arch="arm${target#thumb}" arch="${arch%%-*}" ;;
+              mips64*n32) arch="mipsn32${arch#mips64}" ;;
+              powerpc*) arch="ppc${arch#powerpc}" ;;
+              thumb*) arch="arm${arch#thumb}" ;;
               x86-*) arch="i386" ;;
-              *) arch="${target%%-*}" ;;
             esac
 
             if [[ -z "${arch}" ]]; then
