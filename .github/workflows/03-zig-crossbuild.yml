@@ -35,12 +35,23 @@ env:
   zig_sha256: ${{ inputs.runner == 'amd64' && '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' || 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795' }}
 
 jobs:
-  # Downloads the zig archive once, only when it is not already cached, for all the build jobs to share
-  zig:
-    name: cache zig
+  # Does once what all the build jobs share: downloads the zig archive, only when it is not
+  # already cached, and picks the btop commit so that every target is built from the same source
+  prepare:
+    name: prepare
     # There is no ubuntu-latest label for arm64, so it uses the newest numbered one
     runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    outputs:
+      btop_commit: ${{ steps.btop.outputs.commit }}
     steps:
+      - name: Get the latest btop commit
+        id: btop
+        run: |
+          commit="$(git ls-remote https://github.com/aristocratos/btop.git refs/heads/main | cut -f1)"
+          test -n "${commit}"
+          echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
+          echo "btop commit: https://github.com/aristocratos/btop/commit/${commit}" >> "${GITHUB_STEP_SUMMARY}"
+
       # On a miss the archive downloaded below is saved to the cache when the job ends
       - name: Check the cache for the zig archive
         id: zig-cache
@@ -57,7 +68,7 @@ jobs:
           echo "${zig_sha256}  zig-${zig_arch}-linux-${zig_version}.tar.xz" | sha256sum --check
 
   build:
-    needs: zig
+    needs: prepare
     runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
     strategy:
       fail-fast: false
@@ -105,6 +116,7 @@ jobs:
 
     env:
       CXX: zig c++ -target ${{ matrix.target }}
+      btop_commit: ${{ needs.prepare.outputs.btop_commit }}
 
     steps:
       - name: Restore the zig archive from the cache
@@ -122,7 +134,7 @@ jobs:
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
       - name: Git clone btop
-        run: git clone --depth 1 https://github.com/aristocratos/btop.git
+        run: git clone --depth 1 --revision "${btop_commit}" https://github.com/aristocratos/btop.git
 
       - name: Build btop
         working-directory: btop
@@ -137,3 +149,106 @@ jobs:
           name: btop-${{ matrix.target }}
           path: btop/bin/btop
           if-no-files-found: error
+
+  # Runs every binary under QEMU and checks it reports the commit it was built from
+  test:
+    name: test the binaries
+    needs: [prepare, build]
+    # When a target fails to build the others are still tested
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    env:
+      btop_commit: ${{ needs.prepare.outputs.btop_commit }}
+    steps:
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: btop-*
+          path: binaries
+
+      - name: Run btop --version for each target
+        run: |
+          passed=0 failed=0 untested=0
+          rows="" details=""
+
+          for dir in binaries/btop-*; do
+            target="${dir#binaries/btop-}"
+
+            # QEMU names some architectures differently to zig
+            case "${target}" in
+              *-muslx32) arch="" ;;
+              mips64-*n32) arch="mipsn32" ;;
+              mips64el-*n32) arch="mipsn32el" ;;
+              powerpc*) arch="ppc${target#powerpc}" arch="${arch%%-*}" ;;
+              thumb*) arch="arm${target#thumb}" arch="${arch%%-*}" ;;
+              x86-*) arch="i386" ;;
+              *) arch="${target%%-*}" ;;
+            esac
+
+            if [[ -z "${arch}" ]]; then
+              command="" status="-" result="not tested"
+              why="neither QEMU nor the runner kernel can run x32 binaries"
+              report="result: ${result}, ${why}"
+            else
+              chmod +x "${dir}/btop"
+              run=(timeout 60 "qemu-${arch}" "${dir}/btop" --version)
+              command="${run[*]}" status=0
+              output="$("${run[@]}" 2>&1)" || status="$?"
+              # Remove the colors and find the commit in, for example: btop version: 1.4.8+abc1234
+              output="$(sed 's/\x1b\[[0-9;]*m//g' <<< "${output}")"
+              reported="$(sed -nE 's/^btop version: [^+]+\+([0-9a-f]+)$/\1/p' <<< "${output}")"
+
+              result="FAILED"
+              if [[ "${status}" == 124 ]]; then
+                why="it was still running after 60 seconds"
+              elif ((status > 128)) && signal="$(kill -l "${status}" 2> /dev/null)"; then
+                why="it crashed with SIG${signal}, exit code ${status}"
+              elif [[ "${status}" != 0 ]]; then
+                why="the exit code is ${status}, expected 0"
+              elif [[ -z "${reported}" ]]; then
+                why="the output has no btop version with a commit"
+              elif [[ "${btop_commit}" != "${reported}"* ]]; then
+                why="it reports commit ${reported}, expected ${btop_commit:0:7}"
+              else
+                result="passed"
+                why="the exit code is 0 and it reports commit ${reported}, as expected"
+              fi
+              report="$(printf '$ %s\n%s\n\nexit code: %s\nresult: %s, %s' "${command}" "${output:-(no output)}" "${status}" "${result}" "${why}")"
+            fi
+
+            case "${result}" in
+              passed) passed=$((passed + 1)) ;;
+              FAILED) failed=$((failed + 1)) ;;
+              *) untested=$((untested + 1)) ;;
+            esac
+            rows+="| ${target} | ${result} | ${command:+\`${command}\`} | ${status} | ${why} |"$'\n'
+
+            # The same text goes to the job log and, in a section for each target, to the summary
+            printf '::group::%s: %s\n%s\n::endgroup::\n' "${target}" "${result}" "${report}"
+            open=""
+            if [[ "${result}" == "FAILED" ]]; then open=" open"; fi
+            details+="<details${open}><summary>${target}: ${result}</summary>"$'\n\n```text\n'"${report}"$'\n```\n\n</details>\n\n'
+          done
+
+          totals="${passed} passed, ${failed} failed, ${untested} not tested"
+          echo "${totals}"
+
+          {
+            echo "## btop binary tests: ${totals}"
+            echo
+            echo "Each binary is run with \`--version\` under QEMU. It passes when it exits with code 0 and reports the btop commit it was built from, [${btop_commit:0:7}](https://github.com/aristocratos/btop/commit/${btop_commit})."
+            echo
+            echo "| Target | Result | Command | Exit code | Why |"
+            echo "| --- | --- | --- | --- | --- |"
+            printf '%s\n' "${rows}"
+            echo "### Full output"
+            echo
+            printf '%s' "${details}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          [[ "${failed}" == 0 ]]
