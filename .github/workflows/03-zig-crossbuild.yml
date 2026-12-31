@@ -4,12 +4,22 @@ name: 03 - zig cross build
 # zig bundles clang, lld, libc++ and musl, so there is no cross toolchain to install.
 
 on:
-  - workflow_dispatch
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: The architecture of the GitHub hosted runner to build on
+        type: choice
+        options:
+          - arm64
+          - amd64
+        default: arm64
+
+run-name: 03 - zig cross build on ${{ inputs.runner }}
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner }}
   cancel-in-progress: true
 
 # The same make settings btop's own CI uses for its static linux builds
@@ -18,10 +28,37 @@ env:
   STATIC: "true"
   STRIP: "true"
   VERBOSE: "true"
+  # The zig that runs on the selected runner. Each sha256 is the matching shasum for
+  # x86_64-linux or aarch64-linux from https://ziglang.org/download/index.json
+  zig_version: "0.17.1"
+  zig_arch: ${{ inputs.runner == 'amd64' && 'x86_64' || 'aarch64' }}
+  zig_sha256: ${{ inputs.runner == 'amd64' && '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' || 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795' }}
 
 jobs:
+  # Downloads the zig archive once, only when it is not already cached, for all the build jobs to share
+  zig:
+    name: cache zig
+    # There is no ubuntu-latest label for arm64, so it uses the newest numbered one
+    runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    steps:
+      # On a miss the archive downloaded below is saved to the cache when the job ends
+      - name: Check the cache for the zig archive
+        id: zig-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}.tar.xz
+          key: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}-${{ env.zig_sha256 }}
+          lookup-only: true
+
+      - name: Download zig
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        run: |
+          wget -q "https://ziglang.org/download/${zig_version}/zig-${zig_arch}-linux-${zig_version}.tar.xz"
+          echo "${zig_sha256}  zig-${zig_arch}-linux-${zig_version}.tar.xz" | sha256sum --check
+
   build:
-    runs-on: ubuntu-26.04
+    needs: zig
+    runs-on: ${{ inputs.runner == 'amd64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
     strategy:
       fail-fast: false
       matrix:
@@ -68,17 +105,20 @@ jobs:
 
     env:
       CXX: zig c++ -target ${{ matrix.target }}
-      # The sha256 is the x86_64-linux shasum from https://ziglang.org/download/index.json
-      zig_version: "0.17.1"
-      zig_sha256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 
     steps:
+      - name: Restore the zig archive from the cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}.tar.xz
+          key: zig-${{ env.zig_arch }}-linux-${{ env.zig_version }}-${{ env.zig_sha256 }}
+          fail-on-cache-miss: true
+
       - name: Install zig
         run: |
-          wget -q -P /tmp "https://ziglang.org/download/${zig_version}/zig-x86_64-linux-${zig_version}.tar.xz"
-          echo "${zig_sha256}  /tmp/zig-x86_64-linux-${zig_version}.tar.xz" | sha256sum --check --status
+          echo "${zig_sha256}  zig-${zig_arch}-linux-${zig_version}.tar.xz" | sha256sum --check
           mkdir "${RUNNER_TEMP}/zig"
-          tar -xf "/tmp/zig-x86_64-linux-${zig_version}.tar.xz" -C "${RUNNER_TEMP}/zig" --strip-components=1
+          tar -xf "zig-${zig_arch}-linux-${zig_version}.tar.xz" -C "${RUNNER_TEMP}/zig" --strip-components=1
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
       - name: Git clone btop
